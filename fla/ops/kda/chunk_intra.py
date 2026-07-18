@@ -5,6 +5,7 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import os  # OPENKIMI_GUARDED_DIAGONAL
 import torch
 import triton
 import triton.language as tl
@@ -15,6 +16,18 @@ from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2, gather
 from fla.utils import IS_GATHER_SUPPORTED, IS_TF32_SUPPORTED, autotune_cache_kwargs
+
+OPENKIMI_KDA_GUARDED_DIAGONAL_VERSION = 1
+_OPENKIMI_GUARD_MAX_LOG2_SPAN = float(
+    os.environ.get("K3MINI_KDA_GUARD_SPAN", "232.0")
+)
+_OPENKIMI_GUARD_DOT_PRECISION = os.environ.get(
+    "K3MINI_KDA_GUARD_DOT_PRECISION", "tf32x3"
+)
+if _OPENKIMI_GUARD_DOT_PRECISION not in {"tf32", "tf32x3", "ieee"}:
+    raise ValueError(
+        "K3MINI_KDA_GUARD_DOT_PRECISION must be tf32, tf32x3, or ieee"
+    )
 
 if IS_TF32_SUPPORTED:
     SOLVE_TRIL_DOT_PRECISION = tl.constexpr('tf32')
@@ -377,7 +390,9 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     key=['BK', 'NC', 'BT', 'HV'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['B', 'T'])
+@triton.jit(
+    do_not_specialize=['B', 'T', 'GUARD_MAX_LOG2_SPAN']
+)
 def chunk_kda_bwd_kernel_intra(
     q,
     k,
@@ -406,6 +421,8 @@ def chunk_kda_bwd_kernel_intra(
     IS_VARLEN: tl.constexpr,
     SAFE_GATE: tl.constexpr,
     USE_GATHER: tl.constexpr,
+    GUARD_MAX_LOG2_SPAN,
+    GUARD_DOT_PRECISION: tl.constexpr,  # OPENKIMI_GUARDED_DIAGONAL
 ):
     i_kc, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_b, i_hv = i_bh // HV, i_bh % HV
@@ -509,22 +526,105 @@ def chunk_kda_bwd_kernel_intra(
         b_dq2 += tl.dot(b_dAqk_diag_qk, b_k_exp_diag_qk) * exp_b_g_diag_qk
         b_dk2 += tl.dot(b_dAkk_diag_qk, b_k_exp_diag_qk) * exp_b_g_diag_qk
     else:
-        for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
-            # [BC]
-            b_dAqk = tl.load(dAqk + o_dA + j, mask=m_dA, other=0)
-            b_dAkk = tl.load(dAkk + o_dA + j, mask=m_dA, other=0)
-            # [BK]
-            b_kj = tl.load(p_kj, mask=m_k, other=0).to(tl.float32)
-            b_gkj = tl.load(p_gkj, mask=m_k, other=0).to(tl.float32)
-            # [BC, BK]
-            m_i = o_i[:, None] >= j
-            # [BC, BK]
-            b_gqk = exp2(b_g - b_gkj[None, :])
-            b_dq2 += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
-            b_dk2 += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
+        # OPENKIMI_GUARDED_DIAGONAL: midpoint factorization with an exact fallback.
+        b_guard_rows = o_i[:, None]
+        m_guard = ((i_ti + b_guard_rows) < T) & m_k[None, :]
+        b_guard_max = tl.max(tl.where(m_guard, b_g, -3.402823e38), axis=0)
+        b_guard_min = tl.min(tl.where(m_guard, b_g, 3.402823e38), axis=0)
+        b_guard_span = tl.max(
+            tl.where(m_k, b_guard_max - b_guard_min, 0.0),
+            axis=0,
+        )
+        b_guard_previous = tl.load(
+            g + (i_ti + b_guard_rows - 1) * HV*K + o_k[None, :],
+            mask=(b_guard_rows > 0) & m_guard,
+            other=0.0,
+        ).to(tl.float32)
+        b_guard_monotonic = (
+            (b_guard_rows == 0) | ~m_guard | (b_g <= b_guard_previous)
+        )
+        b_guard_finite = (
+            ~m_guard | ((b_g == b_g) & (tl.abs(b_g) < 3.402823e38))
+        )
+        b_guard_valid_count = tl.sum(
+            tl.sum((b_guard_monotonic & b_guard_finite).to(tl.int32), axis=1),
+            axis=0,
+        )
+        b_guard_fast = (
+            (b_guard_valid_count == BC * BK)
+            & (b_guard_span <= GUARD_MAX_LOG2_SPAN)
+        )
+        b_guard_ref = ((b_guard_max + b_guard_min) * 0.5)[None, :]
+        if b_guard_fast:
+            p_dAqk = tl.make_block_ptr(
+                dAqk, (T, BT), (HV*BT, 1),
+                (i_ti, i_i * BC), (BC, BC), (1, 0),
+            )
+            p_dAkk = tl.make_block_ptr(
+                dAkk, (T, BT), (HV*BT, 1),
+                (i_ti, i_i * BC), (BC, BC), (1, 0),
+            )
+            b_dAqk_diag_qk = tl.load(
+                p_dAqk, boundary_check=(0, 1)
+            ).to(tl.float32)
+            b_dAkk_diag_qk = tl.load(
+                p_dAkk, boundary_check=(0, 1)
+            ).to(tl.float32)
+            m_i_diag_qk = (
+                (o_i[:, None] >= o_i[None, :])
+                & ((i_ti + o_i[:, None]) < T)
+                & ((i_ti + o_i[None, :]) < T)
+            )
+            m_j_diag_qk = (i_ti + o_i[:, None]) < T
+            b_dAqk_diag_qk = tl.where(
+                m_i_diag_qk, b_dAqk_diag_qk, 0.0
+            )
+            b_dAkk_diag_qk = tl.where(
+                m_i_diag_qk, b_dAkk_diag_qk, 0.0
+            )
+            b_g_diag_qk = tl.where(
+                m_j_diag_qk, b_g - b_guard_ref, 0.0
+            )
+            exp_b_g_diag_qk = tl.where(
+                m_j_diag_qk, exp2(b_g_diag_qk), 0.0
+            )
+            exp_neg_b_g_diag_qk = tl.where(
+                m_j_diag_qk, exp2(-b_g_diag_qk), 0.0
+            )
+            b_k_exp_diag_qk = b_k * exp_neg_b_g_diag_qk
+            b_dq2 += (
+                tl.dot(
+                    b_dAqk_diag_qk,
+                    b_k_exp_diag_qk,
+                    input_precision=GUARD_DOT_PRECISION,
+                )
+                * exp_b_g_diag_qk
+            )
+            b_dk2 += (
+                tl.dot(
+                    b_dAkk_diag_qk,
+                    b_k_exp_diag_qk,
+                    input_precision=GUARD_DOT_PRECISION,
+                )
+                * exp_b_g_diag_qk
+            )
+        else:
+            for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
+                # [BC]
+                b_dAqk = tl.load(dAqk + o_dA + j, mask=m_dA, other=0)
+                b_dAkk = tl.load(dAkk + o_dA + j, mask=m_dA, other=0)
+                # [BK]
+                b_kj = tl.load(p_kj, mask=m_k, other=0).to(tl.float32)
+                b_gkj = tl.load(p_gkj, mask=m_k, other=0).to(tl.float32)
+                # [BC, BK]
+                m_i = o_i[:, None] >= j
+                # [BC, BK]
+                b_gqk = exp2(b_g - b_gkj[None, :])
+                b_dq2 += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
+                b_dk2 += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
 
-            p_kj += H*K
-            p_gkj += HV*K
+                p_kj += H*K
+                p_gkj += HV*K
 
     b_db = tl.sum(b_dk2 * b_k, 1)
     b_dk2 *= b_b[:, None]
@@ -612,24 +712,117 @@ def chunk_kda_bwd_kernel_intra(
         b_dkt += tl.dot(b_dAqk_diag_kk, b_q_exp) * exp_neg_b_g_diag_kk
         b_dkt += tl.dot(b_dAkk_diag_kk, b_kb_exp) * exp_neg_b_g_diag_kk
     else:
-        for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
-            # [BC,]
-            b_dAqk = tl.load(dAqk + o_dA + j * HV*BT)
-            b_dAkk = tl.load(dAkk + o_dA + j * HV*BT)
-            # [BK,]
-            b_qj = tl.load(p_qj, mask=m_k, other=0).to(tl.float32)
-            b_kbj = tl.load(p_kj, mask=m_k, other=0).to(tl.float32) * tl.load(p_bj)
-            b_gkj = tl.load(p_gkj, mask=m_k, other=0).to(tl.float32)
-            # [BC, BK]
-            m_i = o_i[:, None] <= j
-            b_gkq = exp2(b_gkj[None, :] - b_g)
-            b_dkt += tl.where(m_i, b_dAqk[:, None] * b_qj[None, :] * b_gkq, 0.)
-            b_dkt += tl.where(m_i, b_dAkk[:, None] * b_kbj[None, :] * b_gkq, 0.)
+        # OPENKIMI_GUARDED_DIAGONAL: midpoint factorization with an exact fallback.
+        b_guard_rows = o_i[:, None]
+        m_guard = ((i_ti + b_guard_rows) < T) & m_k[None, :]
+        b_guard_max = tl.max(tl.where(m_guard, b_g, -3.402823e38), axis=0)
+        b_guard_min = tl.min(tl.where(m_guard, b_g, 3.402823e38), axis=0)
+        b_guard_span = tl.max(
+            tl.where(m_k, b_guard_max - b_guard_min, 0.0),
+            axis=0,
+        )
+        b_guard_previous = tl.load(
+            g + (i_ti + b_guard_rows - 1) * HV*K + o_k[None, :],
+            mask=(b_guard_rows > 0) & m_guard,
+            other=0.0,
+        ).to(tl.float32)
+        b_guard_monotonic = (
+            (b_guard_rows == 0) | ~m_guard | (b_g <= b_guard_previous)
+        )
+        b_guard_finite = (
+            ~m_guard | ((b_g == b_g) & (tl.abs(b_g) < 3.402823e38))
+        )
+        b_guard_valid_count = tl.sum(
+            tl.sum((b_guard_monotonic & b_guard_finite).to(tl.int32), axis=1),
+            axis=0,
+        )
+        b_guard_fast = (
+            (b_guard_valid_count == BC * BK)
+            & (b_guard_span <= GUARD_MAX_LOG2_SPAN)
+        )
+        b_guard_ref = ((b_guard_max + b_guard_min) * 0.5)[None, :]
+        if b_guard_fast:
+            p_q = tl.make_block_ptr(
+                q, (T, K), (H*K, 1),
+                (i_ti, i_k * BK), (BC, BK), (1, 0),
+            )
+            b_q = tl.load(p_q, boundary_check=(0, 1))
+            p_b = tl.make_block_ptr(
+                beta, (T,), (HV,), (i_ti,), (BC,), (0,),
+            )
+            b_b = tl.load(p_b, boundary_check=(0,))
+            p_dAqk = tl.make_block_ptr(
+                dAqk, (BT, T), (1, HV*BT),
+                (i_i * BC, i_ti), (BC, BC), (0, 1),
+            )
+            p_dAkk = tl.make_block_ptr(
+                dAkk, (BT, T), (1, HV*BT),
+                (i_i * BC, i_ti), (BC, BC), (0, 1),
+            )
+            b_dAqk_diag_kk = tl.load(
+                p_dAqk, boundary_check=(0, 1)
+            ).to(tl.float32)
+            b_dAkk_diag_kk = tl.load(
+                p_dAkk, boundary_check=(0, 1)
+            ).to(tl.float32)
+            m_i_diag_kk = (
+                (o_i[:, None] <= o_i[None, :])
+                & ((i_ti + o_i[:, None]) < T)
+                & ((i_ti + o_i[None, :]) < T)
+            )
+            m_j_diag_kk = (i_ti + o_i[:, None]) < T
+            b_dAqk_diag_kk = tl.where(
+                m_i_diag_kk, b_dAqk_diag_kk, 0.0
+            )
+            b_dAkk_diag_kk = tl.where(
+                m_i_diag_kk, b_dAkk_diag_kk, 0.0
+            )
+            b_g_diag_kk = tl.where(
+                m_j_diag_kk, b_g - b_guard_ref, 0.0
+            )
+            exp_b_g_diag_kk = tl.where(
+                m_j_diag_kk, exp2(b_g_diag_kk), 0.0
+            )
+            exp_neg_b_g_diag_kk = tl.where(
+                m_j_diag_kk, exp2(-b_g_diag_kk), 0.0
+            )
+            b_q_exp = b_q * exp_b_g_diag_kk
+            b_kb_exp = b_k * b_b[:, None] * exp_b_g_diag_kk
+            b_dkt += (
+                tl.dot(
+                    b_dAqk_diag_kk,
+                    b_q_exp,
+                    input_precision=GUARD_DOT_PRECISION,
+                )
+                * exp_neg_b_g_diag_kk
+            )
+            b_dkt += (
+                tl.dot(
+                    b_dAkk_diag_kk,
+                    b_kb_exp,
+                    input_precision=GUARD_DOT_PRECISION,
+                )
+                * exp_neg_b_g_diag_kk
+            )
+        else:
+            for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
+                # [BC,]
+                b_dAqk = tl.load(dAqk + o_dA + j * HV*BT)
+                b_dAkk = tl.load(dAkk + o_dA + j * HV*BT)
+                # [BK,]
+                b_qj = tl.load(p_qj, mask=m_k, other=0).to(tl.float32)
+                b_kbj = tl.load(p_kj, mask=m_k, other=0).to(tl.float32) * tl.load(p_bj)
+                b_gkj = tl.load(p_gkj, mask=m_k, other=0).to(tl.float32)
+                # [BC, BK]
+                m_i = o_i[:, None] <= j
+                b_gkq = exp2(b_gkj[None, :] - b_g)
+                b_dkt += tl.where(m_i, b_dAqk[:, None] * b_qj[None, :] * b_gkq, 0.)
+                b_dkt += tl.where(m_i, b_dAkk[:, None] * b_kbj[None, :] * b_gkq, 0.)
 
-            p_qj += H*K
-            p_kj += H*K
-            p_gkj += HV*K
-            p_bj += HV
+                p_qj += H*K
+                p_kj += H*K
+                p_gkj += HV*K
+                p_bj += HV
     p_dk = tl.make_block_ptr(dk, (T, K), (HV*K, 1), (i_ti, i_k * BK), (BC, BK), (1, 0))
     p_dk2 = tl.make_block_ptr(dk2, (T, K), (HV*K, 1), (i_ti, i_k * BK), (BC, BK), (1, 0))
     p_dg = tl.make_block_ptr(dg, (T, K), (HV*K, 1), (i_ti, i_k * BK), (BC, BK), (1, 0))
@@ -922,6 +1115,8 @@ def chunk_kda_bwd_intra(
         NC=NC,
         SAFE_GATE=safe_gate,
         USE_GATHER=IS_GATHER_SUPPORTED,
+        GUARD_MAX_LOG2_SPAN=_OPENKIMI_GUARD_MAX_LOG2_SPAN,
+        GUARD_DOT_PRECISION=_OPENKIMI_GUARD_DOT_PRECISION,
     )
     dq = dq2
     dk = dk2
